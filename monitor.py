@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import datetime
+import email.utils
 import json
 import os
+import smtplib
+import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
+from email.mime.text import MIMEText
 from typing import Any
 
 CINEMA_ID = os.getenv("CINEMA_ID", "12261").strip()
@@ -18,6 +22,11 @@ START_DATE = os.getenv("START_DATE", "2026-12-21").strip()
 STATE_FILE = os.getenv("STATE_FILE", "state.json").strip()
 PUSHPLUS_TOKEN = os.getenv("PUSHPLUS_TOKEN", "").strip()
 SERVERCHAN_KEY = os.getenv("SERVERCHAN_KEY", "").strip()
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
+SMTP_PASS = os.getenv("SMTP_PASS", "").strip()
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.getenv("SMTP_PORT", "465").strip() or "465")
+EMAIL_TO = os.getenv("EMAIL_TO", "").strip() or SMTP_USER
 TEST_NOTIFY = os.getenv("TEST_NOTIFY", "").strip().lower() in ("1", "true", "yes")
 DRY_RUN = os.getenv("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
 BUY_URL = f"https://m.maoyan.com/shows/{CINEMA_ID}?movieId={MOVIE_ID}"
@@ -154,24 +163,67 @@ def _post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
     return json.loads(body)
 
 
-def send_wechat(title: str, markdown_body: str) -> bool:
-    """Send WeChat notification via PushPlus and/or Server酱. Returns True if any succeeds."""
+def infer_smtp_host(email_addr: str) -> str:
+    """Infer common SMTP host from sender email domain."""
+    domain = email_addr.rsplit("@", 1)[-1].lower() if "@" in email_addr else ""
+    mapping = {
+        "163.com": "smtp.163.com",
+        "126.com": "smtp.126.com",
+        "qq.com": "smtp.qq.com",
+        "gmail.com": "smtp.gmail.com",
+    }
+    return mapping.get(domain, "")
+
+
+def send_email(title: str, body: str) -> bool:
+    """Send an independent plain-text email alert via SMTP SSL."""
+    host = SMTP_HOST or infer_smtp_host(SMTP_USER)
+    if not host:
+        print(
+            "SMTP_HOST could not be inferred from SMTP_USER; please set SMTP_HOST.",
+            file=sys.stderr,
+        )
+        return False
+
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = title
+    msg["From"] = SMTP_USER
+    msg["To"] = EMAIL_TO
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid(domain=SMTP_USER.rsplit("@", 1)[-1])
+
+    try:
+        context = ssl.create_default_context()
+        with smtplib.SMTP_SSL(host, SMTP_PORT, timeout=20, context=context) as server:
+            server.login(SMTP_USER, SMTP_PASS)
+            server.sendmail(SMTP_USER, [EMAIL_TO], msg.as_string())
+        print(f"Email notification sent successfully to {EMAIL_TO}")
+        return True
+    except Exception as exc:
+        print(f"Email notification failed: {exc}", file=sys.stderr)
+        return False
+
+
+def send_notifications(title: str, markdown_body: str, require_all: bool = False) -> bool:
+    """Dispatch notifications independently to all configured channels."""
     if DRY_RUN:
         print(f"[DRY_RUN] TITLE: {title}")
         print("[DRY_RUN] BODY:")
         print(markdown_body)
         return True
 
-    if not PUSHPLUS_TOKEN and not SERVERCHAN_KEY:
+    email_configured = bool(SMTP_USER and SMTP_PASS)
+    if not PUSHPLUS_TOKEN and not SERVERCHAN_KEY and not email_configured:
         print(
-            "Warning: Neither PUSHPLUS_TOKEN nor SERVERCHAN_KEY is configured; cannot send WeChat notification.",
+            "Warning: No notification channel configured (PUSHPLUS_TOKEN / SERVERCHAN_KEY / SMTP).",
             file=sys.stderr,
         )
         return False
 
-    any_success = False
+    results: list[bool] = []
 
     if PUSHPLUS_TOKEN:
+        ok = False
         try:
             res = _post_json(
                 "https://www.pushplus.plus/send",
@@ -184,13 +236,15 @@ def send_wechat(title: str, markdown_body: str) -> bool:
             )
             if res.get("code") == 200:
                 print(f"PushPlus notification sent successfully: {res.get('msg')}")
-                any_success = True
+                ok = True
             else:
                 print(f"PushPlus error response: {res}", file=sys.stderr)
         except Exception as exc:
             print(f"PushPlus request failed: {exc}", file=sys.stderr)
+        results.append(ok)
 
     if SERVERCHAN_KEY:
+        ok = False
         try:
             res = _post_json(
                 f"https://sctapi.ftqq.com/{SERVERCHAN_KEY}.send",
@@ -201,13 +255,17 @@ def send_wechat(title: str, markdown_body: str) -> bool:
             )
             if res.get("code") == 0:
                 print("Server酱 notification sent successfully.")
-                any_success = True
+                ok = True
             else:
                 print(f"Server酱 error response: {res}", file=sys.stderr)
         except Exception as exc:
             print(f"Server酱 request failed: {exc}", file=sys.stderr)
+        results.append(ok)
 
-    return any_success
+    if email_configured:
+        results.append(send_email(title, markdown_body))
+
+    return all(results) if require_all else any(results)
 
 
 def load_state(path: str) -> dict[str, Any]:
@@ -287,7 +345,7 @@ def main() -> int:
                 f"**最后报错摘要**：\n```\n{str(exc)[:600]}\n```\n\n"
                 f"可手动打开确认：[猫眼页面]({BUY_URL})"
             )
-            if send_wechat(warn_title, warn_body):
+            if send_notifications(warn_title, warn_body):
                 state["failure_notified"] = True
         state["last_checked"] = now_beijing_iso()
         if not DRY_RUN:
@@ -311,7 +369,7 @@ def main() -> int:
             "、".join(sorted(matched_gt_by_date)) if matched_gt_by_date else "暂未放出"
         )
         body = (
-            f"云端抓取与微信推送链路测试成功！\n\n"
+            f"云端抓取与通知链路测试成功！\n\n"
             f"- **影院**：{cinema_name}\n"
             f"- **影片**：{movie_name}\n"
             f"- **当前已有排片日期**：{dates_text}\n"
@@ -319,7 +377,7 @@ def main() -> int:
             f"- **检测时间**：{now_beijing_iso()}\n\n"
             f"[打开猫眼影院页面]({BUY_URL})"
         )
-        if not send_wechat(title, body):
+        if not send_notifications(title, body, require_all=True):
             return 1
         print("Test notification completed without modifying notified_dates.")
         return 0
@@ -330,7 +388,7 @@ def main() -> int:
     if new_dates:
         title = f"新排片提醒：{movie_name} IMAX GT 已开 ({', '.join(new_dates)})"
         body = format_shows_markdown(cinema_name, movie_name, new_dates, matched_gt_by_date)
-        if not send_wechat(title, body):
+        if not send_notifications(title, body):
             print("Failed to deliver notification; keeping state unchanged.", file=sys.stderr)
             return 1
         for d in new_dates:
